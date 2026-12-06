@@ -11,7 +11,6 @@
 import os
 import sys
 import time
-import urllib.parse
 import datetime
 import requests
 import numpy as np
@@ -21,8 +20,7 @@ import pandas as pd
 ETF_CODE = (os.getenv("ETF_CODE") or "588170").strip()
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL") or "15")
 
-# 手机推送配置（默认使用企业微信群机器人 wecom，也兼容 pushplus / serverchan / bark）
-PUSH_PROVIDER = (os.getenv("PUSH_PROVIDER") or "wecom").strip()
+# 企业微信群机器人配置（填入完整 Webhook 地址或末尾的 key 参数）
 PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "在这里填入企业微信机器人Webhook或key").strip()
 
 # 四重降噪策略参数（默认：极简精选档，每天约 2~4 次高胜率信号）
@@ -195,11 +193,13 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     # 2. 严格截取最新交易日数据计算日内累计 VWAP
     latest_date = df["dt"].iloc[-1][:10]
     today_df = df[df["dt"].str.startswith(latest_date)].copy().reset_index(drop=True)
+    ref_open = float(df[df["dt"] < latest_date]["close"].iloc[-1]) if (df["dt"] < latest_date).any() else float(today_df["open"].iloc[0])
 
     cum_shares = (today_df["vol"] * 100).cumsum().replace(0, np.nan)
     cum_amount = today_df["amount"].cumsum()
     today_df["vwap"] = (cum_amount / cum_shares).fillna(today_df["close"])
     today_df["vwap_dev_pct"] = (today_df["close"] - today_df["vwap"]) / today_df["vwap"] * 100
+    today_df["day_chg_pct"] = (today_df["close"] - ref_open) / ref_open * 100
 
     today_df["upper_sig"] = today_df["vwap"] + SIG_MULT * today_df["atr"]
     today_df["lower_sig"] = today_df["vwap"] - SIG_MULT * today_df["atr"]
@@ -263,67 +263,29 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def send_phone_push(title: str, content: str) -> bool:
-    """向手机发送推送通知（支持企业微信群机器人、PushPlus、Server酱、Bark）"""
+    """向企业微信群机器人发送推送通知"""
     token = PUSH_TOKEN.strip()
     if not token or "填入" in token:
-        print("[警告] 未配置有效 PUSH_TOKEN，跳过手机推送。")
+        print("[警告] 未配置有效 PUSH_TOKEN，跳过企业微信推送。")
         return False
 
     try:
-        if PUSH_PROVIDER == "wecom":
-            webhook_url = (
-                token
-                if token.startswith("http")
-                else f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={token}"
-            )
-            payload = {
-                "msgtype": "text",
-                "text": {
-                    "content": f"{title}\n\n{content}",
-                },
-            }
-            resp = HTTP.post(webhook_url, json=payload, timeout=8)
-            res = resp.json()
-            ok = res.get("errcode") == 0
-            print(f"[推送结果-企业微信] {'成功' if ok else res}")
-            return ok
-
-        elif PUSH_PROVIDER == "pushplus":
-            resp = HTTP.post(
-                "https://www.pushplus.plus/send",
-                json={"token": token, "title": title, "content": content, "template": "txt"},
-                timeout=8,
-            )
-            res = resp.json()
-            ok = res.get("code") == 200
-            print(f"[推送结果-PushPlus] {'成功' if ok else res}")
-            return ok
-
-        elif PUSH_PROVIDER == "serverchan":
-            resp = HTTP.post(
-                f"https://sctapi.ftqq.com/{token}.send",
-                data={"title": title, "desp": content},
-                timeout=8,
-            )
-            res = resp.json()
-            ok = res.get("code") == 0
-            print(f"[推送结果-Server酱] {'成功' if ok else res}")
-            return ok
-
-        elif PUSH_PROVIDER == "bark":
-            base = token.rstrip("/") if token.startswith("http") else f"https://api.day.app/{token}"
-            url = f"{base}/{urllib.parse.quote(title)}/{urllib.parse.quote(content)}?sound=bell&group=ETF_T0"
-            resp = HTTP.get(url, timeout=8)
-            ok = resp.status_code == 200
-            print(f"[推送结果-Bark] {'成功' if ok else resp.text}")
-            return ok
-
-        elif PUSH_PROVIDER == "custom":
-            url = token.replace("{title}", urllib.parse.quote(title)).replace("{content}", urllib.parse.quote(content))
-            resp = HTTP.get(url, timeout=8)
-            print(f"[推送结果-自定义] HTTP {resp.status_code}")
-            return resp.status_code == 200
-
+        webhook_url = (
+            token
+            if token.startswith("http")
+            else f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={token}"
+        )
+        payload = {
+            "msgtype": "text",
+            "text": {
+                "content": f"{title}\n\n{content}",
+            },
+        }
+        resp = HTTP.post(webhook_url, json=payload, timeout=8)
+        res = resp.json()
+        ok = res.get("errcode") == 0
+        print(f"[推送结果-企业微信] {'成功' if ok else res}")
+        return ok
     except Exception as e:
         print(f"[推送异常] {e}")
     return False
@@ -334,8 +296,8 @@ def run_server():
     if "--test" in sys.argv:
         print("正在发送服务端测试推送...")
         send_phone_push(
-            f"【服务端就绪】{ETF_CODE} 24小时做T监控已连接",
-            f"测试时间(北京时间): {get_beijing_now().strftime('%Y-%m-%d %H:%M:%S')}\n策略档位: ±{SIG_MULT}x ATR + RSI(6)≤{RSI_LOW} + {COOLDOWN_MINS}分钟冷却",
+            f"▲ 低吸 | {ETF_CODE} (测试)",
+            "下跌幅度: -1.25%",
         )
         return
 
@@ -377,21 +339,12 @@ def run_server():
                     alert_key = (row["dt"], sig_type)
                     if alert_key not in sent_alerts:
                         sent_alerts.add(alert_key)
-                        t_hm = row["dt"][11:16]
                         is_buy = sig_type == "BUY"
-                        title = (
-                            f"{'▲ 精选低吸买点' if is_buy else '▼ 精选高抛卖点'} | "
-                            f"{ETF_CODE} {name} ({row['close']:.3f})"
-                        )
-                        body = (
-                            f"触发时间: {t_hm} (数据源:{src_name})\n"
-                            f"当前价格: {row['close']:.3f} (偏离VWAP {row['vwap_dev_pct']:+.2f}%)\n"
-                            f"日内VWAP: {row['vwap']:.3f}\n"
-                            f"ATR通道: [{row['lower_sig']:.3f} ~ {row['upper_sig']:.3f}]\n"
-                            f"RSI(6): {row['rsi6']:.1f}\n"
-                            f"操作参考: {'急跌触底共振，可考虑低吸，反弹至VWAP附近兑现' if is_buy else '脉冲冲高滞涨，可考虑高抛底仓，回落至VWAP附近接回'}"
-                        )
-                        print(f"\n[{now.strftime('%H:%M:%S')}] {title}\n{body}\n")
+                        chg_pct = row["day_chg_pct"]
+                        dir_label = "上涨幅度" if chg_pct >= 0 else "下跌幅度"
+                        title = f"{'▲ 低吸' if is_buy else '▼ 高抛'} | {ETF_CODE}"
+                        body = f"{dir_label}: {chg_pct:+.2f}%"
+                        print(f"\n[{now.strftime('%H:%M:%S')}] {title} | {body}\n")
                         send_phone_push(title, body)
 
             latest = today_df.iloc[-1]
