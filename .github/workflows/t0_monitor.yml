@@ -33,7 +33,6 @@ jobs:
       - name: Run T0 monitor
         env:
           ETF_CODE: ${{ secrets.ETF_CODE }}
-          PUSH_PROVIDER: ${{ secrets.PUSH_PROVIDER }}
           PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         run: |
           if [ "${{ github.event.inputs.test_push }}" = "true" ]; then
