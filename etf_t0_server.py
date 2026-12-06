@@ -18,12 +18,12 @@ import numpy as np
 import pandas as pd
 
 # ==================== 核心配置区（优先读取环境变量 / GitHub Secrets） ====================
-ETF_CODE = os.getenv("ETF_CODE", "588170").strip()
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
+ETF_CODE = (os.getenv("ETF_CODE") or "588170").strip()
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL") or "15")
 
 # 手机推送配置（默认使用企业微信群机器人 wecom，也兼容 pushplus / serverchan / bark）
-PUSH_PROVIDER = os.getenv("PUSH_PROVIDER", "wecom").strip()
-PUSH_TOKEN = os.getenv("PUSH_TOKEN", "在这里填入企业微信机器人Webhook或key").strip()
+PUSH_PROVIDER = (os.getenv("PUSH_PROVIDER") or "wecom").strip()
+PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "在这里填入企业微信机器人Webhook或key").strip()
 
 # 四重降噪策略参数（默认：极简精选档，每天约 2~4 次高胜率信号）
 ATR_PERIOD = 14                  # ATR 周期
