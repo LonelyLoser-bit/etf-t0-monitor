@@ -23,15 +23,15 @@ POLL_INTERVAL = int(os.getenv("POLL_INTERVAL") or "15")
 
 # 企业微信群机器人配置（填入完整 Webhook 地址或末尾的 key 参数）
 PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "在这里填入企业微信机器人Webhook或key").strip()
-
-# 通用对称策略参数（与网页版极简精选档 1:1 对齐）
+# 通用对称策略参数（默认开启盘中波动率自适应，与网页版 🤖 智能自适应 1:1 对齐）
+AUTO_ADAPTIVE = (os.getenv("AUTO_ADAPTIVE") or "true").strip().lower() not in ("0", "false", "no")
 ATR_PERIOD = 14                  # ATR 周期
 EMA_FAST_PERIOD = 5              # 短周期拐头均线 EMA(5)
 EMA_CONFIRM_PERIOD = 12          # 结构确认均线 EMA(12)
 EMA_TREND_PERIOD = 30            # 趋势斜率评估均线 EMA(30)
-SIG_MULT = 2.2                   # 强信号通道倍数（VWAP ± 2.2 * ATR）
-COOLDOWN_MINS = 15               # 同向信号最小冷却时间（分钟）
-RSI_LOW = 22                     # 常规超卖阈值（高抛超买阈值自动为 100 - RSI_LOW = 78）
+SIG_MULT = 2.2                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.65~2.25 间动态调节）
+COOLDOWN_MINS = 15               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 8~15 分钟间动态调节）
+RSI_LOW = 22                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 30~22 间动态调节）
 CONFIRM_WINDOW = 12              # 触及极值轨后等待 EMA(12) 确认的最大有效分钟数
 MUTE_EDGE_SESSION = True         # 是否启用首尾盘风控（09:30~09:35 静默，低吸 14:35 截止，高抛 14:55 截止）
 # ======================================================================================
@@ -254,11 +254,13 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     ref_open = today_df["prev_close"].iloc[0] if today_df["prev_close"].iloc[0] > 0 else today_df["open"].iloc[0]
     today_df["day_chg_pct"] = (today_df["close"] - ref_open) / ref_open * 100
 
-    today_df["upper_sig"] = today_df["vwap"] + SIG_MULT * today_df["atr"]
-    today_df["lower_sig"] = today_df["vwap"] - SIG_MULT * today_df["atr"]
-
     buy_signals = []
     sell_signals = []
+    upper_sigs = []
+    lower_sigs = []
+    eff_cooldowns = []
+    eff_mults = []
+    vol_scores = []
 
     last_buy_idx = -999
     last_buy_price = float("inf")
@@ -274,11 +276,49 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     sell_arm_idx = -999
     sell_arm_high = float("-inf")
 
-    rsi_high = 100 - RSI_LOW
+    running_high = float("-inf")
+    running_low = float("inf")
+    smoothed_vol_score = None
+    vol_alpha = 2.0 / (10.0 + 1.0)
 
     for idx, row in today_df.iterrows():
         safe_atr = max(1e-6, row["atr"])
         prev_row = today_df.iloc[idx - 1] if idx > 0 else row
+
+        # 实时测算盘面波动率热度 V_score ∈ [0, 1]（微观ATR% + 时间归一化日内振幅）
+        running_high = max(running_high, row["high"])
+        running_low = min(running_low, row["low"])
+        atr_pct = (safe_atr / max(1e-6, row["close"])) * 100.0
+        atr_score = max(0.0, min(1.0, (atr_pct - 0.13) / (0.24 - 0.13)))
+
+        day_range_pct = ((running_high - running_low) / max(1e-6, ref_open)) * 100.0
+        time_scale = np.sqrt(min(240.0, max(15.0, float(idx + 1))) / 240.0)
+        low_range = 1.2 * time_scale
+        high_range = 2.8 * time_scale
+        range_score = max(0.0, min(1.0, (day_range_pct - low_range) / (high_range - low_range)))
+
+        raw_vol_score = 0.65 * atr_score + 0.35 * range_score
+        smoothed_vol_score = (
+            raw_vol_score
+            if smoothed_vol_score is None
+            else vol_alpha * raw_vol_score + (1.0 - vol_alpha) * smoothed_vol_score
+        )
+        vol_scores.append(smoothed_vol_score)
+
+        if AUTO_ADAPTIVE:
+            eff_sig_mult = round(1.65 + (2.25 - 1.65) * smoothed_vol_score, 2)
+            eff_cooldown_mins = int(round(8 + (15 - 8) * smoothed_vol_score))
+            eff_rsi_low = int(round(30 - (30 - 22) * smoothed_vol_score))
+        else:
+            eff_sig_mult = SIG_MULT
+            eff_cooldown_mins = COOLDOWN_MINS
+            eff_rsi_low = RSI_LOW
+
+        eff_rsi_high = 100 - eff_rsi_low
+        upper_sigs.append(row["vwap"] + eff_sig_mult * safe_atr)
+        lower_sigs.append(row["vwap"] - eff_sig_mult * safe_atr)
+        eff_cooldowns.append(eff_cooldown_mins)
+        eff_mults.append(eff_sig_mult)
 
         slope30 = (
             (row["ema30"] - today_df.loc[max(0, idx - 10), "ema30"]) / safe_atr
@@ -298,8 +338,8 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
 
         # 1. 极值蓄力检测（仅以 EMA30 斜率作为趋势防火墙，避免重复加严）
         counter_trend_buy = slope30 < -0.45
-        req_buy_mult = SIG_MULT + (0.3 if counter_trend_buy else 0.0)
-        req_buy_rsi = max(8, RSI_LOW - (4 if counter_trend_buy else 0))
+        req_buy_mult = eff_sig_mult + (0.3 if counter_trend_buy else 0.0)
+        req_buy_rsi = max(8, eff_rsi_low - (4 if counter_trend_buy else 0))
 
         if idx > 0 and not is_buy_muted and row["low"] <= row["vwap"] - req_buy_mult * safe_atr and row["rsi6"] <= req_buy_rsi:
             if idx - buy_arm_idx > CONFIRM_WINDOW:
@@ -309,8 +349,8 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
             buy_arm_idx = idx
 
         counter_trend_sell = slope30 > 0.45
-        req_sell_mult = SIG_MULT + (0.3 if counter_trend_sell else 0.0)
-        req_sell_rsi = min(92, rsi_high + (4 if counter_trend_sell else 0))
+        req_sell_mult = eff_sig_mult + (0.3 if counter_trend_sell else 0.0)
+        req_sell_rsi = min(92, eff_rsi_high + (4 if counter_trend_sell else 0))
 
         if idx > 0 and not is_sell_muted and row["high"] >= row["vwap"] + req_sell_mult * safe_atr and row["rsi6"] >= req_sell_rsi:
             if idx - sell_arm_idx > CONFIRM_WINDOW:
@@ -330,7 +370,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
             and not is_buy_muted
         )
 
-        if buy_confirmed and buy_unlocked and (idx - last_buy_idx >= COOLDOWN_MINS):
+        if buy_confirmed and buy_unlocked and (idx - last_buy_idx >= eff_cooldown_mins):
             buy_signals.append(True)
             last_buy_idx = idx
             last_buy_price = row["close"]
@@ -349,7 +389,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
             and not is_sell_muted
         )
 
-        if sell_confirmed and sell_unlocked and (idx - last_sell_idx >= COOLDOWN_MINS):
+        if sell_confirmed and sell_unlocked and (idx - last_sell_idx >= eff_cooldown_mins):
             sell_signals.append(True)
             last_sell_idx = idx
             last_sell_price = row["close"]
@@ -358,6 +398,11 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         else:
             sell_signals.append(False)
 
+    today_df["upper_sig"] = upper_sigs
+    today_df["lower_sig"] = lower_sigs
+    today_df["eff_cooldown"] = eff_cooldowns
+    today_df["eff_mult"] = eff_mults
+    today_df["vol_score"] = vol_scores
     today_df["buy_signal"] = buy_signals
     today_df["sell_signal"] = sell_signals
     return today_df
@@ -407,7 +452,6 @@ def run_server():
     sent_alerts = set()
     last_pushed_buy_ts = 0.0
     last_pushed_sell_ts = 0.0
-    cooldown_secs = COOLDOWN_MINS * 60.0
 
     while True:
         now = get_beijing_now()
@@ -454,6 +498,7 @@ def run_server():
                     now_ts = time.time()
                     is_buy = sig_type == "BUY"
                     last_ts = last_pushed_buy_ts if is_buy else last_pushed_sell_ts
+                    cooldown_secs = float(row["eff_cooldown"]) * 60.0
 
                     if alert_key not in sent_alerts and (now_ts - last_ts >= cooldown_secs):
                         sent_alerts.add(alert_key)
@@ -470,10 +515,13 @@ def run_server():
                         send_phone_push(title, body)
 
             latest = today_df.iloc[-1]
+            v_score = latest["vol_score"]
+            regime_str = "温和震荡" if v_score < 0.35 else ("剧烈波动" if v_score > 0.68 else "常规波动")
+            mode_tag = f"自适应:{regime_str}({int(round(v_score * 100))}%) ±{latest['eff_mult']:.2f}x" if AUTO_ADAPTIVE else f"固定 ±{latest['eff_mult']:.2f}x"
             print(
                 f"[{now.strftime('%H:%M:%S')}|{src_name}] {ETF_CODE} 现价:{latest['close']:.3f} | "
                 f"VWAP:{latest['vwap']:.3f} ({latest['vwap_dev_pct']:+.2f}%) | "
-                f"通道:[{latest['lower_sig']:.3f}~{latest['upper_sig']:.3f}] | RSI6:{latest['rsi6']:.1f}"
+                f"通道:[{latest['lower_sig']:.3f}~{latest['upper_sig']:.3f}] | RSI6:{latest['rsi6']:.1f} | {mode_tag}"
             )
 
         except Exception as e:
