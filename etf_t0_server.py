@@ -25,10 +25,14 @@ PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "在这里填入企业微信机器人We
 
 # 四重降噪策略参数（默认：极简精选档，每天约 2~4 次高胜率信号）
 ATR_PERIOD = 14                  # ATR 周期
+EMA_FAST_PERIOD = 10             # 短周期拐头确认均线 EMA(10)
 SIG_MULT = 2.2                   # 强信号通道倍数（VWAP ± 2.2 * ATR）
 RESET_MULT = 0.8                 # 回归重置带倍数（价格需回到 VWAP ± 0.8 * ATR 内才解锁下次同类信号）
 COOLDOWN_MINS = 15               # 同向信号最小冷却时间（分钟）
 RSI_LOW = 22                     # 超卖阈值（高抛超买阈值自动为 100 - RSI_LOW = 78）
+VWAP_SLOPE_LOOKBACK = 15         # VWAP 趋势斜率回看周期（分钟）
+VWAP_SLOPE_ATR_TH = 0.5          # VWAP 倾斜超过 0.5 倍 ATR 视为单边趋势，屏蔽逆势信号
+CONFIRM_WINDOW = 6               # 触及极值轨后等待 EMA(10) 确认的最大有效分钟数
 MUTE_EDGE_SESSION = True         # 是否屏蔽 09:30~09:35 与 14:50~15:00 垃圾撮合时段
 # ===============================================================
 
@@ -172,8 +176,8 @@ def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
 
 
 def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
-    """计算精准日内 VWAP、ATR(14)、RSI(6) 并运行四重降噪信号状态机"""
-    # 1. 跨日计算 ATR(14) 与 Wilder RSI(6)
+    """计算精准日内 VWAP、ATR(14)、EMA(10)、RSI(6) 并运行趋势过滤+二次确认状态机"""
+    # 1. 跨日计算 ATR(14)、EMA(10) 与 Wilder RSI(6)
     prev_close = df["close"].shift(1).fillna(df["open"])
     tr = pd.concat([
         df["high"] - df["low"],
@@ -181,6 +185,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         (df["low"] - prev_close).abs(),
     ], axis=1).max(axis=1)
     df["atr"] = tr.ewm(span=ATR_PERIOD, adjust=False).mean()
+    df["ema10"] = df["close"].ewm(span=EMA_FAST_PERIOD, adjust=False).mean()
 
     delta = df["close"].diff().fillna(0.0)
     gain = delta.clip(lower=0.0)
@@ -192,23 +197,13 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
 
     # 2. 严格截取最新交易日数据计算日内累计 VWAP
     latest_date = df["dt"].iloc[-1][:10]
-    today_df = df[df["dt"].str.startswith(latest_date)].copy().reset_index(drop=True)
-    ref_open = float(df[df["dt"] < latest_date]["close"].iloc[-1]) if (df["dt"] < latest_date).any() else float(today_df["open"].iloc[0])
-
-    cum_shares = (today_df["vol"] * 100).cumsum().replace(0, np.nan)
-    cum_amount = today_df["amount"].cumsum()
-    today_df["vwap"] = (cum_amount / cum_shares).fillna(today_df["close"])
-    today_df["vwap_dev_pct"] = (today_df["close"] - today_df["vwap"]) / today_df["vwap"] * 100
-    today_df["day_chg_pct"] = (today_df["close"] - ref_open) / ref_open * 100
-
-    today_df["upper_sig"] = today_df["vwap"] + SIG_MULT * today_df["atr"]
-    today_df["lower_sig"] = today_df["vwap"] - SIG_MULT * today_df["atr"]
-
-    # 3. 逐根扫描状态机（加入冷却期与回归重置锁）
+    # 3. 逐根扫描状态机（加入 VWAP 斜率保护 + 触轨蓄力 & EMA10 二次确认 + 冷却回归锁）
     buy_signals = []
     sell_signals = []
     last_buy_idx = -999
     last_sell_idx = -999
+    armed_buy_idx = -999
+    armed_sell_idx = -999
     buy_reset_ready = True
     sell_reset_ready = True
     rsi_high = 100 - RSI_LOW
@@ -220,40 +215,50 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         if row["close"] <= row["vwap"] + RESET_MULT * row["atr"]:
             sell_reset_ready = True
 
+        # 防火墙1：计算过去 15 分钟 VWAP 斜率，过滤单边阴跌/逼空趋势
+        ref_vwap = today_df.loc[max(0, idx - VWAP_SLOPE_LOOKBACK), "vwap"]
+        vwap_slope_atr = (row["vwap"] - ref_vwap) / max(1e-6, row["atr"])
+        vwap_downtrend = vwap_slope_atr < -VWAP_SLOPE_ATR_TH
+        vwap_uptrend = vwap_slope_atr > VWAP_SLOPE_ATR_TH
+
         hm = row["dt"][11:16]
         is_muted = MUTE_EDGE_SESSION and (("09:30" <= hm <= "09:35") or ("14:50" <= hm <= "15:00"))
 
-        full_range = max(1e-6, row["high"] - row["low"])
-        lower_shadow = (min(row["open"], row["close"]) - row["low"]) / full_range
-        upper_shadow = (row["high"] - max(row["open"], row["close"])) / full_range
-        bull_rev = (lower_shadow >= 0.35) or (row["close"] > row["open"])
-        bear_rev = (upper_shadow >= 0.35) or (row["close"] < row["open"])
+        # 第一步：触及极值轨 + RSI 超买超卖 -> 进入蓄力观察状态
+        if idx > 0 and not is_muted:
+            if row["low"] <= row["lower_sig"] and row["rsi6"] <= RSI_LOW:
+                armed_buy_idx = idx
+            if row["high"] >= row["upper_sig"] and row["rsi6"] >= rsi_high:
+                armed_sell_idx = idx
 
-        raw_buy = (
-            idx > 0
+        # 第二步：有效窗口内收盘重新站上/跌破 EMA(10) 确认拐头 + 非单边趋势
+        buy_confirmed = (
+            (0 <= idx - armed_buy_idx <= CONFIRM_WINDOW)
+            and (row["close"] > row["ema10"])
+            and (row["close"] >= row["open"])
             and not is_muted
-            and row["low"] <= row["lower_sig"]
-            and row["rsi6"] <= RSI_LOW
-            and bull_rev
+            and not vwap_downtrend
         )
-        if raw_buy and buy_reset_ready and (idx - last_buy_idx >= COOLDOWN_MINS):
+        if buy_confirmed and buy_reset_ready and (idx - last_buy_idx >= COOLDOWN_MINS):
             buy_signals.append(True)
             last_buy_idx = idx
             buy_reset_ready = False
+            armed_buy_idx = -999
         else:
             buy_signals.append(False)
 
-        raw_sell = (
-            idx > 0
+        sell_confirmed = (
+            (0 <= idx - armed_sell_idx <= CONFIRM_WINDOW)
+            and (row["close"] < row["ema10"])
+            and (row["close"] <= row["open"])
             and not is_muted
-            and row["high"] >= row["upper_sig"]
-            and row["rsi6"] >= rsi_high
-            and bear_rev
+            and not vwap_uptrend
         )
-        if raw_sell and sell_reset_ready and (idx - last_sell_idx >= COOLDOWN_MINS):
+        if sell_confirmed and sell_reset_ready and (idx - last_sell_idx >= COOLDOWN_MINS):
             sell_signals.append(True)
             last_sell_idx = idx
             sell_reset_ready = False
+            armed_sell_idx = -999
         else:
             sell_signals.append(False)
 
