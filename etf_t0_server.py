@@ -2,10 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 588170 科创半导体ETF华夏 · 服务端 / GitHub Actions 无人值守做T监控与手机推送脚本
-特性：
-1. 三源自动容灾防拦截：东方财富 -> 腾讯财经 -> 新浪财经 1分钟K线自动切换，免疫海外机房 IP 限流
-2. 完整复刻四重降噪引擎：精准日内 VWAP + ATR(14)通道 + RSI(6)共振 + 冷却回归重置锁 + 首尾盘静默
-3. 支持 GitHub Secrets 环境变量注入与云端分时段自动退出（--session 模式），0 成本白嫖 GitHub Actions
+核心算法与网页版保持 1:1 严格对齐（去冗余实战精选4步标准）：
+1. 三源自动容灾防拦截：东方财富 -> 腾讯财经 -> 新浪财经 1分钟K线自动切换
+2. 对称式双支柱引擎：
+   - 极值蓄力：价格刺穿 VWAP ± ATR 通道且 RSI(6) 超买/超卖（逆势方向仅按 EMA30 斜率加严 +0.3x ATR）
+   - 拐头确认：收盘站稳/跌破 EMA(12) 且 EMA(5) 明确拐头，配合非反向K线触发（低吸 14:35 截止，高抛 14:55 截止）
 """
 
 import os
@@ -23,18 +24,17 @@ POLL_INTERVAL = int(os.getenv("POLL_INTERVAL") or "15")
 # 企业微信群机器人配置（填入完整 Webhook 地址或末尾的 key 参数）
 PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "在这里填入企业微信机器人Webhook或key").strip()
 
-# 四重降噪策略参数（默认：极简精选档，每天约 2~4 次高胜率信号）
+# 通用对称策略参数（与网页版极简精选档 1:1 对齐）
 ATR_PERIOD = 14                  # ATR 周期
-EMA_FAST_PERIOD = 10             # 短周期拐头确认均线 EMA(10)
+EMA_FAST_PERIOD = 5              # 短周期拐头均线 EMA(5)
+EMA_CONFIRM_PERIOD = 12          # 结构确认均线 EMA(12)
+EMA_TREND_PERIOD = 30            # 趋势斜率评估均线 EMA(30)
 SIG_MULT = 2.2                   # 强信号通道倍数（VWAP ± 2.2 * ATR）
-RESET_MULT = 0.8                 # 回归重置带倍数（价格需回到 VWAP ± 0.8 * ATR 内才解锁下次同类信号）
 COOLDOWN_MINS = 15               # 同向信号最小冷却时间（分钟）
-RSI_LOW = 22                     # 超卖阈值（高抛超买阈值自动为 100 - RSI_LOW = 78）
-VWAP_SLOPE_LOOKBACK = 15         # VWAP 趋势斜率回看周期（分钟）
-VWAP_SLOPE_ATR_TH = 0.5          # VWAP 倾斜超过 0.5 倍 ATR 视为单边趋势，屏蔽逆势信号
-CONFIRM_WINDOW = 6               # 触及极值轨后等待 EMA(10) 确认的最大有效分钟数
-MUTE_EDGE_SESSION = True         # 是否屏蔽 09:30~09:35 与 14:50~15:00 垃圾撮合时段
-# ===============================================================
+RSI_LOW = 22                     # 常规超卖阈值（高抛超买阈值自动为 100 - RSI_LOW = 78）
+CONFIRM_WINDOW = 12              # 触及极值轨后等待 EMA(12) 确认的最大有效分钟数
+MUTE_EDGE_SESSION = True         # 是否启用首尾盘风控（09:30~09:35 静默，低吸 14:35 截止，高抛 14:55 截止）
+# ======================================================================================
 
 
 def create_direct_session() -> requests.Session:
@@ -66,19 +66,32 @@ def get_symbol_prefix(code: str) -> str:
 
 
 def get_beijing_now() -> datetime.datetime:
-    """强制获取北京时间（UTC+8），确保在海外服务器或 GitHub Actions（UTC时区）时间准确"""
+    """强制获取北京时间（UTC+8）"""
     utc_now = datetime.datetime.now(datetime.timezone.utc)
     return utc_now + datetime.timedelta(hours=8)
 
 
 def is_trading_time(now: datetime.datetime) -> bool:
     """判断当前是否处于 A 股交易时段（含前后2分钟缓冲）"""
-    if now.weekday() >= 5:  # 周六、周日休市
+    if now.weekday() >= 5:
         return False
     hm = now.strftime("%H:%M")
     morning = "09:28" <= hm <= "11:32"
     afternoon = "12:58" <= hm <= "15:02"
     return morning or afternoon
+
+
+def _normalize_amount(open_p: float, close_p: float, high_p: float, low_p: float, vol_hands: float, raw_amt: float) -> float:
+    """校验单根K线成交额合理性，防止部分接口返回0或单位异常导致VWAP失真"""
+    typical_price = (open_p + close_p + high_p + low_p) / 4.0
+    shares = vol_hands * 100.0
+    if shares <= 0:
+        return raw_amt if raw_amt > 0 else 0.0
+    if raw_amt > 0:
+        implied_price = raw_amt / shares
+        if low_p * 0.8 <= implied_price <= high_p * 1.2:
+            return raw_amt
+    return shares * typical_price
 
 
 def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
@@ -100,10 +113,17 @@ def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
         return code, pd.DataFrame()
 
     name = data["data"].get("name", code)
-    rows = [line.split(",") for line in data["data"]["klines"]]
-    df = pd.DataFrame(rows, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
-    for col in ["open", "close", "high", "low", "vol", "amount"]:
-        df[col] = df[col].astype(float)
+    records = []
+    for line in data["data"]["klines"]:
+        parts = line.split(",")
+        dt = parts[0]
+        o, c, h, l = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+        vol = float(parts[5])
+        raw_amt = float(parts[6]) if len(parts) > 6 else 0.0
+        amt = _normalize_amount(o, c, h, l, vol, raw_amt)
+        records.append([dt, o, c, h, l, vol, amt])
+
+    df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
     return name, df
 
 
@@ -122,11 +142,11 @@ def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame]:
     name = node.get("qt", {}).get(sym, [code, code])[1] if isinstance(node.get("qt"), dict) else code
     records = []
     for item in klines:
-        # 腾讯时间格式: 202612041459 -> 2026-12-04 14:59
         raw_t = str(item[0])
         dt = f"{raw_t[:4]}-{raw_t[4:6]}-{raw_t[6:8]} {raw_t[8:10]}:{raw_t[10:12]}"
         o, c, h, l, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
-        amt = float(item[7]) if len(item) > 7 and item[7] else (vol * 100 * (o + c + h + l) / 4.0)
+        raw_amt = float(item[7]) if len(item) > 7 and item[7] else 0.0
+        amt = _normalize_amount(o, c, h, l, vol, raw_amt)
         records.append([dt, o, c, h, l, vol, amt])
 
     df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
@@ -147,9 +167,8 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
     for item in klines:
         dt = item["day"][:16]
         o, c, h, l = float(item["open"]), float(item["close"]), float(item["high"]), float(item["low"])
-        # 新浪 volume 单位为“股”，统一换算为“手”（除以100）
         vol_hands = float(item["volume"]) / 100.0
-        amt = float(item["volume"]) * ((o + c + h + l) / 4.0)
+        amt = _normalize_amount(o, c, h, l, vol_hands, 0.0)
         records.append([dt, o, c, h, l, vol_hands, amt])
 
     df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
@@ -157,7 +176,7 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
 
 
 def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
-    """三源容灾拉取 1 分钟 K 线，任一接口被海外 IP 拦截自动秒切下一个"""
+    """三源容灾拉取 1 分钟 K 线"""
     sources = [
         ("东财", fetch_from_eastmoney),
         ("腾讯", fetch_from_tencent),
@@ -175,90 +194,167 @@ def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
     raise RuntimeError(f"三个数据源均拉取失败，最后错误: {last_err}")
 
 
+def _compute_wilder_rsi(closes: np.ndarray, period: int = 6) -> np.ndarray:
+    """与前端 JS 端完全一致的 Wilder RSI(6) 递归算法"""
+    n = len(closes)
+    rsi = np.full(n, 50.0, dtype=float)
+    avg_gain = 0.0
+    avg_loss = 0.0
+
+    for i in range(n):
+        prev_c = closes[i - 1] if i > 0 else closes[i]
+        change = closes[i] - prev_c
+        gain = change if change > 0 else 0.0
+        loss = -change if change < 0 else 0.0
+
+        if i == 0:
+            avg_gain = gain
+            avg_loss = loss
+        elif i <= period:
+            avg_gain = (avg_gain * (i - 1) + gain) / i
+            avg_loss = (avg_loss * (i - 1) + loss) / i
+        else:
+            avg_gain = (avg_gain * (period - 1) + gain) / period
+            avg_loss = (avg_loss * (period - 1) + loss) / period
+
+        if avg_loss == 0.0 and avg_gain > 0.0:
+            rsi[i] = 100.0
+        elif avg_gain == 0.0 and avg_loss > 0.0:
+            rsi[i] = 0.0
+        elif avg_loss > 0.0:
+            rs = avg_gain / avg_loss
+            rsi[i] = 100.0 - 100.0 / (1.0 + rs)
+    return rsi
+
+
 def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
-    """计算精准日内 VWAP、ATR(14)、EMA(10)、RSI(6) 并运行趋势过滤+二次确认状态机"""
-    # 1. 跨日计算 ATR(14)、EMA(10) 与 Wilder RSI(6)
+    """通用型对称式日内做T指标与状态机计算（与网页端逻辑 1:1 严格对齐）"""
     prev_close = df["close"].shift(1).fillna(df["open"])
+    df["prev_close"] = prev_close
     tr = pd.concat([
         df["high"] - df["low"],
         (df["high"] - prev_close).abs(),
         (df["low"] - prev_close).abs(),
     ], axis=1).max(axis=1)
+
     df["atr"] = tr.ewm(span=ATR_PERIOD, adjust=False).mean()
-    df["ema10"] = df["close"].ewm(span=EMA_FAST_PERIOD, adjust=False).mean()
+    df["ema5"] = df["close"].ewm(span=EMA_FAST_PERIOD, adjust=False).mean()
+    df["ema12"] = df["close"].ewm(span=EMA_CONFIRM_PERIOD, adjust=False).mean()
+    df["ema30"] = df["close"].ewm(span=EMA_TREND_PERIOD, adjust=False).mean()
+    df["rsi6"] = _compute_wilder_rsi(df["close"].to_numpy(dtype=float), period=6)
 
-    delta = df["close"].diff().fillna(0.0)
-    gain = delta.clip(lower=0.0)
-    loss = (-delta).clip(lower=0.0)
-    avg_gain = gain.ewm(alpha=1 / 6, min_periods=1, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / 6, min_periods=1, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    df["rsi6"] = (100 - (100 / (1 + rs))).fillna(50.0)
-
-    # 2. 严格截取最新交易日数据计算日内累计 VWAP
     latest_date = df["dt"].iloc[-1][:10]
-    # 3. 逐根扫描状态机（加入 VWAP 斜率保护 + 触轨蓄力 & EMA10 二次确认 + 冷却回归锁）
+    today_df = df[df["dt"].str.startswith(latest_date)].copy().reset_index(drop=True)
+
+    cum_vol_shares = (today_df["vol"] * 100).cumsum().replace(0, np.nan)
+    cum_amount = today_df["amount"].cumsum()
+    today_df["vwap"] = (cum_amount / cum_vol_shares).fillna(today_df["close"])
+    today_df["vwap_dev_pct"] = (today_df["close"] - today_df["vwap"]) / today_df["vwap"] * 100
+
+    ref_open = today_df["prev_close"].iloc[0] if today_df["prev_close"].iloc[0] > 0 else today_df["open"].iloc[0]
+    today_df["day_chg_pct"] = (today_df["close"] - ref_open) / ref_open * 100
+
+    today_df["upper_sig"] = today_df["vwap"] + SIG_MULT * today_df["atr"]
+    today_df["lower_sig"] = today_df["vwap"] - SIG_MULT * today_df["atr"]
+
     buy_signals = []
     sell_signals = []
+
     last_buy_idx = -999
+    last_buy_price = float("inf")
     last_sell_idx = -999
-    armed_buy_idx = -999
-    armed_sell_idx = -999
-    buy_reset_ready = True
-    sell_reset_ready = True
+    last_sell_price = float("-inf")
+
+    buy_unlocked = True
+    sell_unlocked = True
+
+    buy_arm_idx = -999
+    buy_arm_low = float("inf")
+
+    sell_arm_idx = -999
+    sell_arm_high = float("-inf")
+
     rsi_high = 100 - RSI_LOW
 
     for idx, row in today_df.iterrows():
-        # 检查是否回归到 VWAP ± RESET_MULT * ATR 缓冲带内
-        if row["close"] >= row["vwap"] - RESET_MULT * row["atr"]:
-            buy_reset_ready = True
-        if row["close"] <= row["vwap"] + RESET_MULT * row["atr"]:
-            sell_reset_ready = True
+        safe_atr = max(1e-6, row["atr"])
+        prev_row = today_df.iloc[idx - 1] if idx > 0 else row
 
-        # 防火墙1：计算过去 15 分钟 VWAP 斜率，过滤单边阴跌/逼空趋势
-        ref_vwap = today_df.loc[max(0, idx - VWAP_SLOPE_LOOKBACK), "vwap"]
-        vwap_slope_atr = (row["vwap"] - ref_vwap) / max(1e-6, row["atr"])
-        vwap_downtrend = vwap_slope_atr < -VWAP_SLOPE_ATR_TH
-        vwap_uptrend = vwap_slope_atr > VWAP_SLOPE_ATR_TH
+        slope30 = (
+            (row["ema30"] - today_df.loc[max(0, idx - 10), "ema30"]) / safe_atr
+            if idx >= 5
+            else 0.0
+        )
+
+        if row["close"] >= row["vwap"] - 0.5 * safe_atr or row["close"] <= last_buy_price - 1.5 * safe_atr:
+            buy_unlocked = True
+        if row["close"] <= row["vwap"] + 0.5 * safe_atr or row["close"] >= last_sell_price + 1.5 * safe_atr:
+            sell_unlocked = True
 
         hm = row["dt"][11:16]
-        is_muted = MUTE_EDGE_SESSION and (("09:30" <= hm <= "09:35") or ("14:50" <= hm <= "15:00"))
+        is_open_muted = MUTE_EDGE_SESSION and ("09:30" <= hm <= "09:35")
+        is_buy_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:35")
+        is_sell_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:55")
 
-        # 第一步：触及极值轨 + RSI 超买超卖 -> 进入蓄力观察状态
-        if idx > 0 and not is_muted:
-            if row["low"] <= row["lower_sig"] and row["rsi6"] <= RSI_LOW:
-                armed_buy_idx = idx
-            if row["high"] >= row["upper_sig"] and row["rsi6"] >= rsi_high:
-                armed_sell_idx = idx
+        # 1. 极值蓄力检测（仅以 EMA30 斜率作为趋势防火墙，避免重复加严）
+        counter_trend_buy = slope30 < -0.45
+        req_buy_mult = SIG_MULT + (0.3 if counter_trend_buy else 0.0)
+        req_buy_rsi = max(8, RSI_LOW - (4 if counter_trend_buy else 0))
 
-        # 第二步：有效窗口内收盘重新站上/跌破 EMA(10) 确认拐头 + 非单边趋势
+        if idx > 0 and not is_buy_muted and row["low"] <= row["vwap"] - req_buy_mult * safe_atr and row["rsi6"] <= req_buy_rsi:
+            if idx - buy_arm_idx > CONFIRM_WINDOW:
+                buy_arm_low = row["low"]
+            else:
+                buy_arm_low = min(buy_arm_low, row["low"])
+            buy_arm_idx = idx
+
+        counter_trend_sell = slope30 > 0.45
+        req_sell_mult = SIG_MULT + (0.3 if counter_trend_sell else 0.0)
+        req_sell_rsi = min(92, rsi_high + (4 if counter_trend_sell else 0))
+
+        if idx > 0 and not is_sell_muted and row["high"] >= row["vwap"] + req_sell_mult * safe_atr and row["rsi6"] >= req_sell_rsi:
+            if idx - sell_arm_idx > CONFIRM_WINDOW:
+                sell_arm_high = row["high"]
+            else:
+                sell_arm_high = max(sell_arm_high, row["high"])
+            sell_arm_idx = idx
+
+        # 2. 结构反转确认（站稳/跌破 EMA12 + EMA5 拐头 + 适配ETF最小跳动K线）
         buy_confirmed = (
-            (0 <= idx - armed_buy_idx <= CONFIRM_WINDOW)
-            and (row["close"] > row["ema10"])
+            (0 <= idx - buy_arm_idx <= CONFIRM_WINDOW)
+            and (row["close"] > row["ema12"])
+            and (row["ema5"] > prev_row["ema5"])
             and (row["close"] >= row["open"])
-            and not is_muted
-            and not vwap_downtrend
+            and (row["close"] > buy_arm_low)
+            and (row["close"] < row["vwap"] - 0.5 * safe_atr)
+            and not is_buy_muted
         )
-        if buy_confirmed and buy_reset_ready and (idx - last_buy_idx >= COOLDOWN_MINS):
+
+        if buy_confirmed and buy_unlocked and (idx - last_buy_idx >= COOLDOWN_MINS):
             buy_signals.append(True)
             last_buy_idx = idx
-            buy_reset_ready = False
-            armed_buy_idx = -999
+            last_buy_price = row["close"]
+            buy_unlocked = False
+            buy_arm_idx = -999
         else:
             buy_signals.append(False)
 
         sell_confirmed = (
-            (0 <= idx - armed_sell_idx <= CONFIRM_WINDOW)
-            and (row["close"] < row["ema10"])
+            (0 <= idx - sell_arm_idx <= CONFIRM_WINDOW)
+            and (row["close"] < row["ema12"])
+            and (row["ema5"] < prev_row["ema5"])
             and (row["close"] <= row["open"])
-            and not is_muted
-            and not vwap_uptrend
+            and (row["close"] < sell_arm_high)
+            and (row["close"] > row["vwap"] + 0.5 * safe_atr)
+            and not is_sell_muted
         )
-        if sell_confirmed and sell_reset_ready and (idx - last_sell_idx >= COOLDOWN_MINS):
+
+        if sell_confirmed and sell_unlocked and (idx - last_sell_idx >= COOLDOWN_MINS):
             sell_signals.append(True)
             last_sell_idx = idx
-            sell_reset_ready = False
-            armed_sell_idx = -999
+            last_sell_price = row["close"]
+            sell_unlocked = False
+            sell_arm_idx = -999
         else:
             sell_signals.append(False)
 
@@ -297,7 +393,6 @@ def send_phone_push(title: str, content: str) -> bool:
 
 
 def run_server():
-    # 支持命令行 --test 参数快速验证手机是否能收到推送
     if "--test" in sys.argv:
         print("正在发送服务端测试推送...")
         send_phone_push(
@@ -306,16 +401,19 @@ def run_server():
         )
         return
 
-    # --session 模式专为 GitHub Actions 设计：当前半场交易结束自动退出释放免费额度
     session_mode = "--session" in sys.argv
     start_bj = get_beijing_now()
-    print(f"[{start_bj.strftime('%Y-%m-%d %H:%M:%S')} CST] 启动 {ETF_CODE} 做T监控 (三源防拦截 | session_mode={session_mode})...")
-    sent_alerts = set()  # 记录已推送的 (dt, signal_type) 防止重复发送
+    print(f"[{start_bj.strftime('%Y-%m-%d %H:%M:%S')} CST] 启动 {ETF_CODE} 通用双模做T监控 (三源防拦截 | session_mode={session_mode})...")
+    sent_alerts = set()
+    last_pushed_buy_ts = 0.0
+    last_pushed_sell_ts = 0.0
+    cooldown_secs = COOLDOWN_MINS * 60.0
 
     while True:
         now = get_beijing_now()
+        today_str = now.strftime("%Y-%m-%d")
+        hm_now = now.strftime("%H:%M")
 
-        # 非交易时段处理
         if not is_trading_time(now):
             if session_mode:
                 print(f"[{now.strftime('%H:%M:%S')} CST] 当前半场交易时段已结束，自动退出以节省 GitHub Actions 额度。")
@@ -329,11 +427,22 @@ def run_server():
                 time.sleep(POLL_INTERVAL)
                 continue
 
+            latest_bar_date = raw_df["dt"].iloc[-1][:10]
+            if latest_bar_date != today_str:
+                if session_mode and hm_now >= "09:35":
+                    print(f"[{now.strftime('%H:%M:%S')} CST] 今日({today_str})无实时行情数据（节假日休市），自动退出。")
+                    break
+                print(f"[{now.strftime('%H:%M:%S')}|{src_name}] 等待 {today_str} 集合竞价首根行情...")
+                time.sleep(POLL_INTERVAL)
+                continue
+
             today_df = analyze_signals(raw_df)
-            # 检查最新已收盘或正在跳动的最后两根 K 线，防止跨分钟边界漏掉信号
             check_rows = today_df.tail(2)
 
             for _, row in check_rows.iterrows():
+                if not row["dt"].startswith(today_str):
+                    continue
+
                 sig_type = None
                 if row["buy_signal"]:
                     sig_type = "BUY"
@@ -342,9 +451,17 @@ def run_server():
 
                 if sig_type:
                     alert_key = (row["dt"], sig_type)
-                    if alert_key not in sent_alerts:
+                    now_ts = time.time()
+                    is_buy = sig_type == "BUY"
+                    last_ts = last_pushed_buy_ts if is_buy else last_pushed_sell_ts
+
+                    if alert_key not in sent_alerts and (now_ts - last_ts >= cooldown_secs):
                         sent_alerts.add(alert_key)
-                        is_buy = sig_type == "BUY"
+                        if is_buy:
+                            last_pushed_buy_ts = now_ts
+                        else:
+                            last_pushed_sell_ts = now_ts
+
                         chg_pct = row["day_chg_pct"]
                         dir_label = "上涨幅度" if chg_pct >= 0 else "下跌幅度"
                         title = f"{'▲ 低吸' if is_buy else '▼ 高抛'} | {ETF_CODE}"
