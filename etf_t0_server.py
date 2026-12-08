@@ -22,7 +22,8 @@ ETF_CODE = (os.getenv("ETF_CODE") or "588170").strip()
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL") or "15")
 
 # 企业微信群机器人配置（填入完整 Webhook 地址或末尾的 key 参数）
-PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "在这里填入企业微信机器人Webhook或key").strip()
+PUSH_TOKEN = (os.getenv("PUSH_TOKEN") or "").strip()
+
 # 通用对称策略参数（默认开启盘中波动率自适应，与网页版 🤖 智能自适应 1:1 对齐）
 AUTO_ADAPTIVE = (os.getenv("AUTO_ADAPTIVE") or "true").strip().lower() not in ("0", "false", "no")
 ATR_PERIOD = 14                  # ATR 周期
@@ -115,7 +116,7 @@ def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
         "end": "20500101",
         "lmt": "750",
     }
-    resp = HTTP.get(url, params=params, timeout=5)
+    resp = HTTP.get(url, params=params, timeout=(3, 5))
     data = resp.json()
     if not data or not data.get("data") or not data["data"].get("klines"):
         return code, pd.DataFrame()
@@ -140,7 +141,7 @@ def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame]:
     sym = get_symbol_prefix(code)
     url = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
     params = {"param": f"{sym},m1,,750"}
-    resp = HTTP.get(url, params=params, timeout=5)
+    resp = HTTP.get(url, params=params, timeout=(3, 5))
     data = resp.json()
     node = data.get("data", {}).get(sym, {})
     klines = node.get("m1", [])
@@ -166,7 +167,7 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
     sym = get_symbol_prefix(code)
     url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
     params = {"symbol": sym, "scale": "1", "ma": "no", "datalen": "750"}
-    resp = HTTP.get(url, params=params, timeout=5)
+    resp = HTTP.get(url, params=params, timeout=(3, 5))
     klines = resp.json()
     if not isinstance(klines, list) or not klines:
         return code, pd.DataFrame()
@@ -254,13 +255,15 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     """通用型对称式日内做T指标与状态机计算（与网页端逻辑 1:1 严格对齐）"""
     prev_close = df["close"].shift(1).fillna(df["open"])
     df["prev_close"] = prev_close
-    tr = pd.concat([
+    is_new_day = df["dt"].str.slice(0, 10) != df["dt"].shift(1).str.slice(0, 10)
+    raw_tr = pd.concat([
         df["high"] - df["low"],
         (df["high"] - prev_close).abs(),
         (df["low"] - prev_close).abs(),
     ], axis=1).max(axis=1)
+    tr = np.where(is_new_day, df["high"] - df["low"], raw_tr)
 
-    df["atr"] = tr.ewm(span=ATR_PERIOD, adjust=False).mean()
+    df["atr"] = pd.Series(tr, index=df.index).ewm(span=ATR_PERIOD, adjust=False).mean()
     df["ema5"] = df["close"].ewm(span=EMA_FAST_PERIOD, adjust=False).mean()
     df["ema12"] = df["close"].ewm(span=EMA_CONFIRM_PERIOD, adjust=False).mean()
     df["ema30"] = df["close"].ewm(span=EMA_TREND_PERIOD, adjust=False).mean()
@@ -379,6 +382,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
             sell_unlocked = True
 
         hm = row["dt"][11:16]
+        is_bar_closed = (idx < len(today_df) - 1) or (hm >= "15:00")
         is_open_muted = MUTE_EDGE_SESSION and ("09:30" <= hm <= "09:35")
         is_buy_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:35")
         is_sell_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:55")
@@ -406,11 +410,11 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
                 sell_arm_high = max(sell_arm_high, row["high"])
             sell_arm_idx = idx
 
-        # 2. 双均线结构反转确认
+        # 2. 已收盘 K 线突破 EMA(12) 确认（消除未收盘毛刺与 EMA5 滞后）
         buy_confirmed = (
-            (0 <= idx - buy_arm_idx <= CONFIRM_WINDOW)
+            is_bar_closed
+            and (0 <= idx - buy_arm_idx <= CONFIRM_WINDOW)
             and (row["close"] > row["ema12"])
-            and (row["ema5"] > prev_row["ema5"])
             and (row["close"] >= row["open"])
             and (row["close"] > buy_arm_low)
             and (row["close"] < row["vwap"] - 0.5 * safe_atr)
@@ -427,9 +431,9 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
             buy_signals.append(False)
 
         sell_confirmed = (
-            (0 <= idx - sell_arm_idx <= CONFIRM_WINDOW)
+            is_bar_closed
+            and (0 <= idx - sell_arm_idx <= CONFIRM_WINDOW)
             and (row["close"] < row["ema12"])
-            and (row["ema5"] < prev_row["ema5"])
             and (row["close"] <= row["open"])
             and (row["close"] < sell_arm_high)
             and (row["close"] > row["vwap"] + 0.5 * safe_atr)
@@ -474,7 +478,7 @@ def send_phone_push(title: str, content: str) -> bool:
                 "content": f"{title}\n\n{content}",
             },
         }
-        resp = HTTP.post(webhook_url, json=payload, timeout=8)
+        resp = HTTP.post(webhook_url, json=payload, timeout=(3, 6))
         res = resp.json()
         ok = res.get("errcode") == 0
         print(f"[推送结果-企业微信] {'成功' if ok else res}")
@@ -485,17 +489,21 @@ def send_phone_push(title: str, content: str) -> bool:
 
 
 def run_server():
+    token_status = f"已配置(长度:{len(PUSH_TOKEN)})" if (PUSH_TOKEN and "填入" not in PUSH_TOKEN) else "未配置"
     if "--test" in sys.argv:
-        print("正在发送服务端测试推送...")
+        print(f"正在发送服务端测试推送... | PUSH_TOKEN: {token_status}")
         send_phone_push(
             f"▲ 低吸 | {ETF_CODE} (测试)",
-            "下跌幅度: -1.25%",
+            "下跌幅度: -1.25% | 触发价: 0.785",
         )
         return
 
     session_mode = "--session" in sys.argv
     start_bj = get_beijing_now()
-    print(f"[{start_bj.strftime('%Y-%m-%d %H:%M:%S')} CST] 启动 {ETF_CODE} 通用双模做T监控 (三源防拦截 | session_mode={session_mode})...")
+    print(
+        f"[{start_bj.strftime('%Y-%m-%d %H:%M:%S')} CST] 启动 {ETF_CODE} 通用双模做T监控 "
+        f"(三源防拦截 | session_mode={session_mode} | PUSH_TOKEN:{token_status})..."
+    )
     sent_alerts = set()
     last_pushed_buy_ts = 0.0
     last_pushed_sell_ts = 0.0
@@ -561,14 +569,18 @@ def run_server():
                         chg_pct = row["day_chg_pct"]
                         dir_label = "上涨幅度" if chg_pct >= 0 else "下跌幅度"
                         title = f"{'▲ 低吸' if is_buy else '▼ 高抛'} | {ETF_CODE}"
-                        body = f"{dir_label}: {chg_pct:+.2f}%"
+                        body = f"{dir_label}: {chg_pct:+.2f}% | 触发价: {row['close']:.3f}"
                         print(f"\n[{now.strftime('%H:%M:%S')}] {title} | {body}\n")
                         send_phone_push(title, body)
 
             latest = today_df.iloc[-1]
             v_score = latest["vol_score"]
             regime_str = "温和震荡" if v_score < 0.35 else ("剧烈波动" if v_score > 0.68 else "常规波动")
-            mode_tag = f"自适应:{regime_str}({int(round(v_score * 100))}%) ±{latest['eff_mult']:.2f}x" if AUTO_ADAPTIVE else f"固定 ±{latest['eff_mult']:.2f}x"
+            mode_tag = (
+                f"自适应:{regime_str}({int(round(v_score * 100))}%) ±{latest['eff_mult']:.2f}x"
+                if AUTO_ADAPTIVE
+                else f"固定 ±{latest['eff_mult']:.2f}x"
+            )
             print(
                 f"[{now.strftime('%H:%M:%S')}|{src_name}] {ETF_CODE} 现价:{latest['close']:.3f} | "
                 f"VWAP:{latest['vwap']:.3f} ({latest['vwap_dev_pct']:+.2f}%) | "
