@@ -29,9 +29,9 @@ ATR_PERIOD = 14                  # ATR 周期
 EMA_FAST_PERIOD = 5              # 短周期拐头均线 EMA(5)
 EMA_CONFIRM_PERIOD = 12          # 结构确认均线 EMA(12)
 EMA_TREND_PERIOD = 30            # 趋势斜率评估均线 EMA(30)
-SIG_MULT = 2.2                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.65~2.25 间动态调节）
-COOLDOWN_MINS = 15               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 8~15 分钟间动态调节）
-RSI_LOW = 22                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 30~22 间动态调节）
+SIG_MULT = 2.2                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.60~2.15 间动态调节）
+COOLDOWN_MINS = 15               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 7~15 分钟间动态调节）
+RSI_LOW = 22                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 31~22 间动态调节）
 CONFIRM_WINDOW = 12              # 触及极值轨后等待 EMA(12) 确认的最大有效分钟数
 MUTE_EDGE_SESSION = True         # 是否启用首尾盘风控（09:30~09:35 静默，低吸 14:35 截止，高抛 14:55 截止）
 # ======================================================================================
@@ -81,8 +81,16 @@ def is_trading_time(now: datetime.datetime) -> bool:
     return morning or afternoon
 
 
+def is_pre_session_wait(now: datetime.datetime) -> bool:
+    """判断是否处于早盘/午盘开盘前的提前唤醒等待窗口（防止cron提前触发导致脚本直接退出）"""
+    if now.weekday() >= 5:
+        return False
+    hm = now.strftime("%H:%M")
+    return ("08:00" <= hm < "09:28") or ("12:00" <= hm < "12:58")
+
+
 def _normalize_amount(open_p: float, close_p: float, high_p: float, low_p: float, vol_hands: float, raw_amt: float) -> float:
-    """校验单根K线成交额合理性，防止部分接口返回0或单位异常导致VWAP失真"""
+    """校验成交额合理性，防止部分数据源返回 0 或单位异常导致 VWAP 归零"""
     typical_price = (open_p + close_p + high_p + low_p) / 4.0
     shares = vol_hands * 100.0
     if shares <= 0:
@@ -105,7 +113,7 @@ def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
         "klt": "1",
         "fqt": "1",
         "end": "20500101",
-        "lmt": "260",
+        "lmt": "750",
     }
     resp = HTTP.get(url, params=params, timeout=5)
     data = resp.json()
@@ -131,7 +139,7 @@ def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame]:
     """数据源2：腾讯财经 1 分钟 K 线（海外机房抗封锁极强）"""
     sym = get_symbol_prefix(code)
     url = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
-    params = {"param": f"{sym},m1,,260"}
+    params = {"param": f"{sym},m1,,750"}
     resp = HTTP.get(url, params=params, timeout=5)
     data = resp.json()
     node = data.get("data", {}).get(sym, {})
@@ -157,22 +165,21 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
     """数据源3：新浪财经 1 分钟 K 线（备用兜底）"""
     sym = get_symbol_prefix(code)
     url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
-    params = {"symbol": sym, "scale": "1", "ma": "no", "datalen": "260"}
+    params = {"symbol": sym, "scale": "1", "ma": "no", "datalen": "750"}
     resp = HTTP.get(url, params=params, timeout=5)
     klines = resp.json()
-    if not isinstance(klines, list) or len(klines) == 0:
-        return code, pd.DataFrame()
-
-    records = []
-    for item in klines:
-        dt = item["day"][:16]
-        o, c, h, l = float(item["open"]), float(item["close"]), float(item["high"]), float(item["low"])
-        vol_hands = float(item["volume"]) / 100.0
-        amt = _normalize_amount(o, c, h, l, vol_hands, 0.0)
-        records.append([dt, o, c, h, l, vol_hands, amt])
-
-    df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
-    return code, df
+def _clean_kline_df(df: pd.DataFrame) -> pd.DataFrame:
+    """过滤异常停牌或零值 K 线，防止脏数据污染 EMA / ATR 递推链"""
+    if df.empty:
+        return df
+    valid = (
+        (df["open"] > 0)
+        & (df["close"] > 0)
+        & (df["high"] > 0)
+        & (df["low"] > 0)
+        & np.isfinite(df["close"])
+    )
+    return df[valid].reset_index(drop=True)
 
 
 def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
@@ -186,6 +193,7 @@ def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
     for src_name, fetcher in sources:
         try:
             name, df = fetcher(code)
+            df = _clean_kline_df(df)
             if not df.empty:
                 return name, df, src_name
         except Exception as e:
@@ -244,7 +252,32 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     df["rsi6"] = _compute_wilder_rsi(df["close"].to_numpy(dtype=float), period=6)
 
     latest_date = df["dt"].iloc[-1][:10]
+    prior_df = df[~df["dt"].str.startswith(latest_date)]
     today_df = df[df["dt"].str.startswith(latest_date)].copy().reset_index(drop=True)
+
+    # 基于历史交易日滚动分位数 (P20 ~ P85) 自动标定当前 ETF 的波动率量程
+    atr_low, atr_high, range_low, range_high = 0.13, 0.24, 1.2, 2.8
+    if len(prior_df) >= 25:
+        valid_parts = []
+        day_ranges = []
+        for _, g in prior_df.groupby(prior_df["dt"].str.slice(0, 10)):
+            sub = g.iloc[14:] if len(g) > 20 else g
+            valid_parts.append((sub["atr"] / sub["close"].clip(lower=1e-6)) * 100.0)
+            if len(g) >= 120:
+                r_open = g["prev_close"].iloc[0] if g["prev_close"].iloc[0] > 0 else g["open"].iloc[0]
+                day_ranges.append(((g["high"].max() - g["low"].min()) / max(1e-6, r_open)) * 100.0)
+        atr_series = pd.concat(valid_parts, ignore_index=True).dropna()
+        if len(atr_series) >= 20:
+            atr_low = float(np.percentile(atr_series, 20))
+            atr_high = max(atr_low + 0.04, float(np.percentile(atr_series, 85)))
+            imp_r_low = atr_low * 8.5
+            imp_r_high = atr_high * 11.5
+            if len(day_ranges) >= 2:
+                range_low = 0.5 * float(np.percentile(day_ranges, 20)) + 0.5 * imp_r_low
+                range_high = 0.5 * float(np.percentile(day_ranges, 85)) + 0.5 * imp_r_high
+            else:
+                range_low, range_high = imp_r_low, imp_r_high
+            range_high = max(range_low + 0.4, range_high)
 
     cum_vol_shares = (today_df["vol"] * 100).cumsum().replace(0, np.nan)
     cum_amount = today_df["amount"].cumsum()
@@ -285,17 +318,16 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         safe_atr = max(1e-6, row["atr"])
         prev_row = today_df.iloc[idx - 1] if idx > 0 else row
 
-        # 实时测算盘面波动率热度 V_score ∈ [0, 1]（微观ATR% + 时间归一化日内振幅）
         running_high = max(running_high, row["high"])
         running_low = min(running_low, row["low"])
         atr_pct = (safe_atr / max(1e-6, row["close"])) * 100.0
-        atr_score = max(0.0, min(1.0, (atr_pct - 0.13) / (0.24 - 0.13)))
+        atr_score = max(0.0, min(1.0, (atr_pct - atr_low) / max(1e-4, atr_high - atr_low)))
 
         day_range_pct = ((running_high - running_low) / max(1e-6, ref_open)) * 100.0
         time_scale = np.sqrt(min(240.0, max(15.0, float(idx + 1))) / 240.0)
-        low_range = 1.2 * time_scale
-        high_range = 2.8 * time_scale
-        range_score = max(0.0, min(1.0, (day_range_pct - low_range) / (high_range - low_range)))
+        low_range = range_low * time_scale
+        high_range = range_high * time_scale
+        range_score = max(0.0, min(1.0, (day_range_pct - low_range) / max(1e-4, high_range - low_range)))
 
         raw_vol_score = 0.65 * atr_score + 0.35 * range_score
         smoothed_vol_score = (
@@ -306,9 +338,9 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         vol_scores.append(smoothed_vol_score)
 
         if AUTO_ADAPTIVE:
-            eff_sig_mult = round(1.65 + (2.25 - 1.65) * smoothed_vol_score, 2)
-            eff_cooldown_mins = int(round(8 + (15 - 8) * smoothed_vol_score))
-            eff_rsi_low = int(round(30 - (30 - 22) * smoothed_vol_score))
+            eff_sig_mult = round(1.60 + (2.15 - 1.60) * smoothed_vol_score, 2)
+            eff_cooldown_mins = int(round(7 + (15 - 7) * smoothed_vol_score))
+            eff_rsi_low = int(round(31 - (31 - 22) * smoothed_vol_score))
         else:
             eff_sig_mult = SIG_MULT
             eff_cooldown_mins = COOLDOWN_MINS
@@ -336,7 +368,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         is_buy_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:35")
         is_sell_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:55")
 
-        # 1. 极值蓄力检测（仅以 EMA30 斜率作为趋势防火墙，避免重复加严）
+        # 1. 极值蓄力检测
         counter_trend_buy = slope30 < -0.45
         req_buy_mult = eff_sig_mult + (0.3 if counter_trend_buy else 0.0)
         req_buy_rsi = max(8, eff_rsi_low - (4 if counter_trend_buy else 0))
@@ -359,7 +391,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
                 sell_arm_high = max(sell_arm_high, row["high"])
             sell_arm_idx = idx
 
-        # 2. 结构反转确认（站稳/跌破 EMA12 + EMA5 拐头 + 适配ETF最小跳动K线）
+        # 2. 双均线结构反转确认
         buy_confirmed = (
             (0 <= idx - buy_arm_idx <= CONFIRM_WINDOW)
             and (row["close"] > row["ema12"])
@@ -459,6 +491,10 @@ def run_server():
         hm_now = now.strftime("%H:%M")
 
         if not is_trading_time(now):
+            if session_mode and is_pre_session_wait(now):
+                print(f"[{now.strftime('%H:%M:%S')} CST] 提前唤醒，等待开盘时段自动启动盯盘...")
+                time.sleep(30)
+                continue
             if session_mode:
                 print(f"[{now.strftime('%H:%M:%S')} CST] 当前半场交易时段已结束，自动退出以节省 GitHub Actions 额度。")
                 break
