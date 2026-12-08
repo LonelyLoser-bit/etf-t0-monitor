@@ -168,6 +168,21 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
     params = {"symbol": sym, "scale": "1", "ma": "no", "datalen": "750"}
     resp = HTTP.get(url, params=params, timeout=5)
     klines = resp.json()
+    if not isinstance(klines, list) or not klines:
+        return code, pd.DataFrame()
+
+    records = []
+    for item in klines:
+        dt = item["day"][:16]
+        o, c, h, l = float(item["open"]), float(item["close"]), float(item["high"]), float(item["low"])
+        vol_hands = float(item["volume"]) / 100.0
+        amt = _normalize_amount(o, c, h, l, vol_hands, 0.0)
+        records.append([dt, o, c, h, l, vol_hands, amt])
+
+    df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
+    return code, df
+
+
 def _clean_kline_df(df: pd.DataFrame) -> pd.DataFrame:
     """过滤异常停牌或零值 K 线，防止脏数据污染 EMA / ATR 递推链"""
     if df.empty:
