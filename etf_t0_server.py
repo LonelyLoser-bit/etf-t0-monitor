@@ -30,9 +30,9 @@ ATR_PERIOD = 14                  # ATR 周期
 EMA_FAST_PERIOD = 5              # 短周期拐头均线 EMA(5)
 EMA_CONFIRM_PERIOD = 12          # 结构确认均线 EMA(12)
 EMA_TREND_PERIOD = 30            # 趋势斜率评估均线 EMA(30)
-SIG_MULT = 2.2                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.60~2.15 间动态调节）
-COOLDOWN_MINS = 15               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 7~15 分钟间动态调节）
-RSI_LOW = 22                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 31~22 间动态调节）
+SIG_MULT = 1.6                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.60~2.15 间动态调节）
+COOLDOWN_MINS = 5               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 7~15 分钟间动态调节）
+RSI_LOW = 32                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 31~22 间动态调节）
 CONFIRM_WINDOW = 12              # 触及极值轨后等待 EMA(12) 确认的最大有效分钟数
 MUTE_EDGE_SESSION = True         # 是否启用首尾盘风控（09:30~09:35 静默，低吸 14:35 截止，高抛 14:55 截止）
 # ======================================================================================
