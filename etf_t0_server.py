@@ -30,9 +30,9 @@ ATR_PERIOD = 14                  # ATR 周期
 EMA_FAST_PERIOD = 5              # 短周期拐头均线 EMA(5)
 EMA_CONFIRM_PERIOD = 12          # 结构确认均线 EMA(12)
 EMA_TREND_PERIOD = 30            # 趋势斜率评估均线 EMA(30)
-SIG_MULT = 1.6                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.60~2.15 间动态调节）
-COOLDOWN_MINS = 5               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 7~15 分钟间动态调节）
-RSI_LOW = 32                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 31~22 间动态调节）
+SIG_MULT = 2.2                   # 固定模式下的强信号通道倍数（AUTO_ADAPTIVE=True 时自动在 1.60~2.15 间动态调节）
+COOLDOWN_MINS = 15               # 固定模式下的冷却时间（AUTO_ADAPTIVE=True 时自动在 7~15 分钟间动态调节）
+RSI_LOW = 22                     # 固定模式下的超卖阈值（AUTO_ADAPTIVE=True 时自动在 31~22 间动态调节）
 CONFIRM_WINDOW = 12              # 触及极值轨后等待 EMA(12) 确认的最大有效分钟数
 MUTE_EDGE_SESSION = True         # 是否启用首尾盘风控（09:30~09:35 静默，低吸 14:35 截止，高抛 14:55 截止）
 # ======================================================================================
@@ -103,7 +103,7 @@ def _normalize_amount(open_p: float, close_p: float, high_p: float, low_p: float
     return shares * typical_price
 
 
-def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
+def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame, float | None]:
     """数据源1：东方财富 1 分钟 K 线"""
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     params = {
@@ -119,9 +119,11 @@ def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
     resp = HTTP.get(url, params=params, timeout=(3, 5))
     data = resp.json()
     if not data or not data.get("data") or not data["data"].get("klines"):
-        return code, pd.DataFrame()
+        return code, pd.DataFrame(), None
 
     name = data["data"].get("name", code)
+    raw_pre = data["data"].get("preKPrice") or data["data"].get("preClose")
+    pre_close = float(raw_pre) if raw_pre and float(raw_pre) > 0 else None
     records = []
     for line in data["data"]["klines"]:
         parts = line.split(",")
@@ -133,10 +135,10 @@ def fetch_from_eastmoney(code: str) -> tuple[str, pd.DataFrame]:
         records.append([dt, o, c, h, l, vol, amt])
 
     df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
-    return name, df
+    return name, df, pre_close
 
 
-def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame]:
+def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame, float | None]:
     """数据源2：腾讯财经 1 分钟 K 线（海外机房抗封锁极强）"""
     sym = get_symbol_prefix(code)
     url = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
@@ -146,9 +148,11 @@ def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame]:
     node = data.get("data", {}).get(sym, {})
     klines = node.get("m1", [])
     if not klines:
-        return code, pd.DataFrame()
+        return code, pd.DataFrame(), None
 
-    name = node.get("qt", {}).get(sym, [code, code])[1] if isinstance(node.get("qt"), dict) else code
+    qt_list = node.get("qt", {}).get(sym) if isinstance(node.get("qt"), dict) else None
+    name = qt_list[1] if isinstance(qt_list, list) and len(qt_list) > 1 else code
+    pre_close = float(qt_list[4]) if isinstance(qt_list, list) and len(qt_list) > 4 and float(qt_list[4]) > 0 else None
     records = []
     for item in klines:
         raw_t = str(item[0])
@@ -159,10 +163,10 @@ def fetch_from_tencent(code: str) -> tuple[str, pd.DataFrame]:
         records.append([dt, o, c, h, l, vol, amt])
 
     df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
-    return name, df
+    return name, df, pre_close
 
 
-def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
+def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame, float | None]:
     """数据源3：新浪财经 1 分钟 K 线（备用兜底）"""
     sym = get_symbol_prefix(code)
     url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
@@ -170,7 +174,7 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
     resp = HTTP.get(url, params=params, timeout=(3, 5))
     klines = resp.json()
     if not isinstance(klines, list) or not klines:
-        return code, pd.DataFrame()
+        return code, pd.DataFrame(), None
 
     records = []
     for item in klines:
@@ -181,7 +185,7 @@ def fetch_from_sina(code: str) -> tuple[str, pd.DataFrame]:
         records.append([dt, o, c, h, l, vol_hands, amt])
 
     df = pd.DataFrame(records, columns=["dt", "open", "close", "high", "low", "vol", "amount"])
-    return code, df
+    return code, df, None
 
 
 def _clean_kline_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -198,7 +202,7 @@ def _clean_kline_df(df: pd.DataFrame) -> pd.DataFrame:
     return df[valid].reset_index(drop=True)
 
 
-def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
+def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str, float | None]:
     """三源容灾拉取 1 分钟 K 线"""
     sources = [
         ("东财", fetch_from_eastmoney),
@@ -208,10 +212,10 @@ def fetch_1m_kline(code: str) -> tuple[str, pd.DataFrame, str]:
     last_err = None
     for src_name, fetcher in sources:
         try:
-            name, df = fetcher(code)
+            name, df, pre_close = fetcher(code)
             df = _clean_kline_df(df)
             if not df.empty:
-                return name, df, src_name
+                return name, df, src_name, pre_close
         except Exception as e:
             last_err = f"{src_name}异常({e})"
             continue
@@ -251,8 +255,70 @@ def _compute_wilder_rsi(closes: np.ndarray, period: int = 6) -> np.ndarray:
     return rsi
 
 
-def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
-    """通用型对称式日内做T指标与状态机计算（与网页端逻辑 1:1 严格对齐）"""
+def fit_macd_and_detect_extrema(macd_hist: np.ndarray) -> tuple[np.ndarray, dict[int, dict]]:
+    """局部加权二次多项式回归 (LOESS Degree-2) 实时拟合 MACD 动量柱并捕捉显著顶/底拐点"""
+    n = len(macd_hist)
+    fitted = np.zeros(n, dtype=float)
+    half_win = 5
+
+    for i in range(n):
+        start = max(0, i - half_win)
+        end = min(n - 1, i + half_win)
+        s0 = s1 = s2 = s3 = s4 = 0.0
+        sy0 = sy1 = sy2 = 0.0
+        span = max(half_win, max(i - start, end - i)) + 0.5
+
+        for j in range(start, end + 1):
+            x = float(j - i)
+            u = abs(x) / span
+            w = (1.0 - u ** 3) ** 3
+            x2 = x * x
+            h_val = float(macd_hist[j])
+            s0 += w
+            s1 += w * x
+            s2 += w * x2
+            s3 += w * x2 * x
+            s4 += w * x2 * x2
+            sy0 += w * h_val
+            sy1 += w * x * h_val
+            sy2 += w * x2 * h_val
+
+        det = (
+            s0 * (s2 * s4 - s3 * s3)
+            - s1 * (s1 * s4 - s2 * s3)
+            + s2 * (s1 * s3 - s2 * s2)
+        )
+        if abs(det) > 1e-12:
+            det0 = (
+                sy0 * (s2 * s4 - s3 * s3)
+                - s1 * (sy1 * s4 - sy2 * s3)
+                + s2 * (sy1 * s3 - sy2 * s2)
+            )
+            fitted[i] = det0 / det
+        else:
+            fitted[i] = float(macd_hist[i])
+
+    abs_hist = np.sort(np.abs(macd_hist))
+    noise_floor = float(abs_hist[int(len(abs_hist) * 0.35)]) if len(abs_hist) > 0 else 0.0
+    extrema_map: dict[int, dict] = {}
+    last_ext_idx = -999
+
+    for i in range(2, n - 1):
+        if i - last_ext_idx < 5:
+            continue
+        prev_v, curr_v, next_v = fitted[i - 1], fitted[i], fitted[i + 1]
+        if curr_v > prev_v and curr_v >= next_v and curr_v > noise_floor and macd_hist[i] > 0:
+            extrema_map[i] = {"type": "top", "val": curr_v}
+            last_ext_idx = i
+        elif curr_v < prev_v and curr_v <= next_v and abs(curr_v) > noise_floor and macd_hist[i] < 0:
+            extrema_map[i] = {"type": "bottom", "val": curr_v}
+            last_ext_idx = i
+
+    return fitted, extrema_map
+
+
+def analyze_signals(df: pd.DataFrame, api_pre_close: float | None = None) -> pd.DataFrame:
+    """通用型对称式日内做T指标与状态机计算（与网页端逻辑 1:1 严格对齐，含空间硬前置与MACD拟合先手）"""
     prev_close = df["close"].shift(1).fillna(df["open"])
     df["prev_close"] = prev_close
     is_new_day = df["dt"].str.slice(0, 10) != df["dt"].shift(1).str.slice(0, 10)
@@ -266,6 +332,10 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     df["atr"] = pd.Series(tr, index=df.index).ewm(span=ATR_PERIOD, adjust=False).mean()
     df["ema5"] = df["close"].ewm(span=EMA_FAST_PERIOD, adjust=False).mean()
     df["ema12"] = df["close"].ewm(span=EMA_CONFIRM_PERIOD, adjust=False).mean()
+    df["ema26"] = df["close"].ewm(span=26, adjust=False).mean()
+    df["dif"] = df["ema12"] - df["ema26"]
+    df["dea"] = df["dif"].ewm(span=9, adjust=False).mean()
+    df["macd_hist"] = (df["dif"] - df["dea"]) * 2.0
     df["ema30"] = df["close"].ewm(span=EMA_TREND_PERIOD, adjust=False).mean()
     df["rsi6"] = _compute_wilder_rsi(df["close"].to_numpy(dtype=float), period=6)
 
@@ -302,11 +372,23 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     today_df["vwap"] = (cum_amount / cum_vol_shares).fillna(today_df["close"])
     today_df["vwap_dev_pct"] = (today_df["close"] - today_df["vwap"]) / today_df["vwap"] * 100
 
-    ref_open = today_df["prev_close"].iloc[0] if today_df["prev_close"].iloc[0] > 0 else today_df["open"].iloc[0]
-    today_df["day_chg_pct"] = (today_df["close"] - ref_open) / ref_open * 100
+    if not prior_df.empty:
+        ref_prev_close = float(prior_df["close"].iloc[-1])
+    elif api_pre_close and api_pre_close > 0:
+        ref_prev_close = float(api_pre_close)
+    elif today_df["prev_close"].iloc[0] > 0:
+        ref_prev_close = float(today_df["prev_close"].iloc[0])
+    else:
+        ref_prev_close = float(today_df["open"].iloc[0])
+
+    today_df["day_chg_pct"] = (today_df["close"] - ref_prev_close) / ref_prev_close * 100
 
     buy_signals = []
     sell_signals = []
+    buy_armed_list = []
+    sell_armed_list = []
+    buy_muted_list = []
+    sell_muted_list = []
     upper_sigs = []
     lower_sigs = []
     eff_cooldowns = []
@@ -341,7 +423,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         atr_pct = (safe_atr / max(1e-6, row["close"])) * 100.0
         atr_score = max(0.0, min(1.0, (atr_pct - atr_low) / max(1e-4, atr_high - atr_low)))
 
-        day_range_pct = ((running_high - running_low) / max(1e-6, ref_open)) * 100.0
+        day_range_pct = ((running_high - running_low) / max(1e-6, ref_prev_close)) * 100.0
         time_scale = np.sqrt(min(240.0, max(15.0, float(idx + 1))) / 240.0)
         low_range = range_low * time_scale
         high_range = range_high * time_scale
@@ -386,6 +468,8 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
         is_open_muted = MUTE_EDGE_SESSION and ("09:30" <= hm <= "09:35")
         is_buy_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:35")
         is_sell_muted = is_open_muted or (MUTE_EDGE_SESSION and hm >= "14:55")
+        buy_muted_list.append(is_buy_muted)
+        sell_muted_list.append(is_sell_muted)
 
         # 1. 极值蓄力检测
         counter_trend_buy = slope30 < -0.45
@@ -410,10 +494,15 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
                 sell_arm_high = max(sell_arm_high, row["high"])
             sell_arm_idx = idx
 
+        buy_armed_now = 0 <= idx - buy_arm_idx <= CONFIRM_WINDOW
+        sell_armed_now = 0 <= idx - sell_arm_idx <= CONFIRM_WINDOW
+        buy_armed_list.append(buy_armed_now)
+        sell_armed_list.append(sell_armed_now)
+
         # 2. 已收盘 K 线突破 EMA(12) 确认（消除未收盘毛刺与 EMA5 滞后）
         buy_confirmed = (
             is_bar_closed
-            and (0 <= idx - buy_arm_idx <= CONFIRM_WINDOW)
+            and buy_armed_now
             and (row["close"] > row["ema12"])
             and (row["close"] >= row["open"])
             and (row["close"] > buy_arm_low)
@@ -432,7 +521,7 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
 
         sell_confirmed = (
             is_bar_closed
-            and (0 <= idx - sell_arm_idx <= CONFIRM_WINDOW)
+            and sell_armed_now
             and (row["close"] < row["ema12"])
             and (row["close"] <= row["open"])
             and (row["close"] < sell_arm_high)
@@ -456,6 +545,48 @@ def analyze_signals(df: pd.DataFrame) -> pd.DataFrame:
     today_df["vol_score"] = vol_scores
     today_df["buy_signal"] = buy_signals
     today_df["sell_signal"] = sell_signals
+
+    # 3. 空间硬前置 + MACD 柱状图实时拟合先手信号（先吸/背吸、先抛/背抛）
+    _, extrema_map = fit_macd_and_detect_extrema(today_df["macd_hist"].to_numpy(dtype=float))
+    pre_buy_tags = [""] * len(today_df)
+    pre_sell_tags = [""] * len(today_df)
+    last_bottom_info = None
+    last_top_info = None
+    last_pre_buy_idx = -999
+    last_pre_sell_idx = -999
+
+    for idx, row in today_df.iterrows():
+        if row["buy_signal"] or row["sell_signal"]:
+            continue
+        ext = extrema_map.get(idx)
+        if not ext:
+            continue
+
+        if ext["type"] == "bottom":
+            is_div = (
+                last_bottom_info is not None
+                and idx - last_bottom_info["idx"] <= 45
+                and row["low"] <= last_bottom_info["price"] * 1.0005
+                and ext["val"] > last_bottom_info["val"] * 0.85
+            )
+            last_bottom_info = {"idx": idx, "price": row["low"], "val": ext["val"]}
+            if buy_armed_list[idx] and not buy_muted_list[idx] and idx - last_pre_buy_idx >= 8:
+                last_pre_buy_idx = idx
+                pre_buy_tags[idx] = "背吸" if is_div else "先吸"
+        elif ext["type"] == "top":
+            is_div = (
+                last_top_info is not None
+                and idx - last_top_info["idx"] <= 45
+                and row["high"] >= last_top_info["price"] * 0.9995
+                and ext["val"] < last_top_info["val"] * 0.85
+            )
+            last_top_info = {"idx": idx, "price": row["high"], "val": ext["val"]}
+            if sell_armed_list[idx] and not sell_muted_list[idx] and idx - last_pre_sell_idx >= 8:
+                last_pre_sell_idx = idx
+                pre_sell_tags[idx] = "背抛" if is_div else "先抛"
+
+    today_df["pre_buy_tag"] = pre_buy_tags
+    today_df["pre_sell_tag"] = pre_sell_tags
     return today_df
 
 
@@ -494,7 +625,7 @@ def run_server():
         print(f"正在发送服务端测试推送... | PUSH_TOKEN: {token_status}")
         send_phone_push(
             f"▲ 低吸 | {ETF_CODE} (测试)",
-            "下跌幅度: -1.25% | 触发价: 0.785",
+            "涨跌幅: -1.25% | 触发价: 0.785",
         )
         return
 
@@ -507,6 +638,8 @@ def run_server():
     sent_alerts = set()
     last_pushed_buy_ts = 0.0
     last_pushed_sell_ts = 0.0
+    last_pushed_pre_buy_ts = 0.0
+    last_pushed_pre_sell_ts = 0.0
 
     while True:
         now = get_beijing_now()
@@ -525,27 +658,31 @@ def run_server():
             continue
 
         try:
-            name, raw_df, src_name = fetch_1m_kline(ETF_CODE)
+            name, raw_df, src_name, api_pre_close = fetch_1m_kline(ETF_CODE)
             if raw_df.empty:
                 time.sleep(POLL_INTERVAL)
                 continue
 
             latest_bar_date = raw_df["dt"].iloc[-1][:10]
             if latest_bar_date != today_str:
-                if session_mode and hm_now >= "09:35":
+                if session_mode and hm_now >= "09:45":
                     print(f"[{now.strftime('%H:%M:%S')} CST] 今日({today_str})无实时行情数据（节假日休市），自动退出。")
                     break
                 print(f"[{now.strftime('%H:%M:%S')}|{src_name}] 等待 {today_str} 集合竞价首根行情...")
                 time.sleep(POLL_INTERVAL)
                 continue
 
-            today_df = analyze_signals(raw_df)
-            check_rows = today_df.tail(2)
+            today_df = analyze_signals(raw_df, api_pre_close=api_pre_close)
+            check_rows = today_df.tail(3)
 
             for _, row in check_rows.iterrows():
                 if not row["dt"].startswith(today_str):
                     continue
 
+                now_ts = time.time()
+                chg_pct = row["day_chg_pct"]
+
+                # 1. 精选确认信号（最高优先级）
                 sig_type = None
                 if row["buy_signal"]:
                     sig_type = "BUY"
@@ -554,7 +691,6 @@ def run_server():
 
                 if sig_type:
                     alert_key = (row["dt"], sig_type)
-                    now_ts = time.time()
                     is_buy = sig_type == "BUY"
                     last_ts = last_pushed_buy_ts if is_buy else last_pushed_sell_ts
                     cooldown_secs = float(row["eff_cooldown"]) * 60.0
@@ -566,10 +702,31 @@ def run_server():
                         else:
                             last_pushed_sell_ts = now_ts
 
-                        chg_pct = row["day_chg_pct"]
-                        dir_label = "上涨幅度" if chg_pct >= 0 else "下跌幅度"
-                        title = f"{'▲ 低吸' if is_buy else '▼ 高抛'} | {ETF_CODE}"
-                        body = f"{dir_label}: {chg_pct:+.2f}% | 触发价: {row['close']:.3f}"
+                        title = f"{'▲ 精选低吸' if is_buy else '▼ 精选高抛'} | {ETF_CODE}"
+                        body = f"涨跌幅: {chg_pct:+.2f}% | 触发价: {row['close']:.3f}"
+                        print(f"\n[{now.strftime('%H:%M:%S')}] {title} | {body}\n")
+                        send_phone_push(title, body)
+                    continue
+
+                # 2. 空间硬前置后的 MACD 先手信号（先吸/背吸、先抛/背抛）
+                if row["pre_buy_tag"]:
+                    tag = row["pre_buy_tag"]
+                    alert_key = (row["dt"], f"PRE_BUY_{tag}")
+                    if alert_key not in sent_alerts and (now_ts - last_pushed_pre_buy_ts >= 480.0):
+                        sent_alerts.add(alert_key)
+                        last_pushed_pre_buy_ts = now_ts
+                        title = f"⚡ {tag}（刺穿下轨+MACD拐头） | {ETF_CODE}"
+                        body = f"涨跌幅: {chg_pct:+.2f}% | 触发价: {row['close']:.3f}"
+                        print(f"\n[{now.strftime('%H:%M:%S')}] {title} | {body}\n")
+                        send_phone_push(title, body)
+                elif row["pre_sell_tag"]:
+                    tag = row["pre_sell_tag"]
+                    alert_key = (row["dt"], f"PRE_SELL_{tag}")
+                    if alert_key not in sent_alerts and (now_ts - last_pushed_pre_sell_ts >= 480.0):
+                        sent_alerts.add(alert_key)
+                        last_pushed_pre_sell_ts = now_ts
+                        title = f"⚡ {tag}（刺穿上轨+MACD拐头） | {ETF_CODE}"
+                        body = f"涨跌幅: {chg_pct:+.2f}% | 触发价: {row['close']:.3f}"
                         print(f"\n[{now.strftime('%H:%M:%S')}] {title} | {body}\n")
                         send_phone_push(title, body)
 
